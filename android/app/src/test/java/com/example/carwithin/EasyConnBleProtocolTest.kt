@@ -104,5 +104,9 @@ class EasyConnBleProtocolTest {
         assertTrue(model.matches("DIRECT-ZS_ABCD"))
         assertTrue(model.matches("RT250_5678"))
         assertTrue(!model.matches("Home-Wi-Fi"))
+
+        assertTrue(isDashboardBluetoothName("ZS_A1B2"))
+        assertTrue(isDashboardBluetoothName("CYCLONE-RT250"))
+        assertTrue(!isDashboardBluetoothName("Xiaomi Buds 5"))
     }
 }

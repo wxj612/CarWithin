@@ -79,6 +79,16 @@ internal fun resolveCarLifeCanvas(
     CarLifeResolutionMode.SD_480 -> InstrumentOutput.WIDTH to InstrumentOutput.HEIGHT
 }
 
+internal fun isDashboardBluetoothName(name: CharSequence?): Boolean {
+    val text = name?.toString()?.trim().orEmpty()
+    if (text.isEmpty()) return false
+    return text.startsWith("ZS_", ignoreCase = true) ||
+        text.startsWith("ZS-", ignoreCase = true) ||
+        text.startsWith("CYCLONE", ignoreCase = true) ||
+        text.startsWith("RT250", ignoreCase = true) ||
+        text.startsWith("RT150", ignoreCase = true)
+}
+
 internal fun browserCanvasSize(width: Int, height: Int): Pair<Int, Int>? {
     if (width !in 320..8192 || height !in 320..8192) return null
     val scale = minOf(1.0, 1920.0 / width, 1080.0 / height)
@@ -1086,28 +1096,57 @@ class ProjectionService : Service() {
     private fun carWithPhysicalOutput(): android.media.AudioDeviceInfo? {
         val audio = getSystemService(android.media.AudioManager::class.java)
         val outputs = audio.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
-        val externalTypes = setOf(
-            android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+        val wiredTypes = setOf(
+            android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            android.media.AudioDeviceInfo.TYPE_USB_HEADSET,
+            android.media.AudioDeviceInfo.TYPE_USB_DEVICE,
+        )
+        outputs.firstOrNull { it.type in wiredTypes }?.let { return it }
+
+        val a2dpDevices = outputs.filter { it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+        a2dpDevices.firstOrNull { !isDashboardBluetoothName(it.productName) }?.let { return it }
+        a2dpDevices.firstOrNull()?.let { return it }
+
+        val bleTypes = setOf(
             android.media.AudioDeviceInfo.TYPE_BLE_HEADSET,
             android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER,
-            android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-            android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
-            android.media.AudioDeviceInfo.TYPE_USB_HEADSET,
         )
-        return outputs.firstOrNull { it.type in externalTypes }
-            ?: outputs.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+        val bleDevices = outputs.filter { it.type in bleTypes }
+        bleDevices.firstOrNull { !isDashboardBluetoothName(it.productName) }?.let { return it }
+        bleDevices.firstOrNull()?.let { return it }
+
+        val scoDevices = outputs.filter { it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+        scoDevices.firstOrNull { !isDashboardBluetoothName(it.productName) }?.let { return it }
+        scoDevices.firstOrNull()?.let { return it }
+
+        return outputs.firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
     }
 
     private inner class CarLifeSession(fps: Int, requestedWidth: Int, requestedHeight: Int, wifiSound: Boolean,
                                        private val host: LocalCarLifeHost?,
                                        private val retryStarterRestart: Boolean) : CarLifeLink.Callback, H264Decoder.Listener {
         val browserAudio = if (wifiSound) BrowserAudioFeed() else null
-        // Xiaomi CarWith and vivo Jovi InCar (com.vivo.car.networking) both register a loopback AudioMix
-        // on USAGE_MEDIA for the CarLife session, so our replay must opt out and pick a real output.
+        // Xiaomi CarWith, vivo Jovi InCar, and OPPO Car+ register a loopback AudioMix on USAGE_MEDIA
+        // for the CarLife session, so our replay must opt out and route directly to the active physical output.
         private val physicalOutput: (() -> android.media.AudioDeviceInfo?)? =
-            if (host == LocalCarLifeHost.XIAOMI || host == LocalCarLifeHost.VIVO_JOVI) ::carWithPhysicalOutput else null
-        private val mediaAudio = CarLifeAudio(browserAudio, navigation = false, excludeFromCapture = physicalOutput != null, physicalOutput = physicalOutput)
-        private val navigationAudio = CarLifeAudio(null, navigation = true, excludeFromCapture = physicalOutput != null, physicalOutput = physicalOutput)
+            if (host == LocalCarLifeHost.XIAOMI || host == LocalCarLifeHost.VIVO_JOVI || host == LocalCarLifeHost.OPPO) ::carWithPhysicalOutput else null
+        private val audioLog: (String) -> Unit = { msg -> main.post { record(msg) } }
+        private val mediaAudio = CarLifeAudio(browserAudio, navigation = false, excludeFromCapture = physicalOutput != null, physicalOutput = physicalOutput, onLog = audioLog)
+        private val navigationAudio = CarLifeAudio(null, navigation = true, excludeFromCapture = physicalOutput != null, physicalOutput = physicalOutput, onLog = audioLog)
+        private val audioManager = getSystemService(android.media.AudioManager::class.java)
+        private val audioDeviceCallback: android.media.AudioDeviceCallback? = if (physicalOutput != null) {
+            object : android.media.AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>) {
+                    mediaAudio.updatePreferredDevice()
+                    navigationAudio.updatePreferredDevice()
+                }
+                override fun onAudioDevicesRemoved(removedDevices: Array<out android.media.AudioDeviceInfo>) {
+                    mediaAudio.updatePreferredDevice()
+                    navigationAudio.updatePreferredDevice()
+                }
+            }.also { cb -> audioManager.registerAudioDeviceCallback(cb, main) }
+        } else null
 
         override fun onAudioFormat(navigation: Boolean, rate: Int, channels: Int, format: Int) {
             (if (navigation) navigationAudio else mediaAudio).configure(rate, channels, format)
@@ -1280,6 +1319,7 @@ class ProjectionService : Service() {
         @Synchronized
         fun close() {
             closed = true
+            audioDeviceCallback?.let { runCatching { audioManager.unregisterAudioDeviceCallback(it) } }
             link.stop()
             mediaAudio.close()
             navigationAudio.close()

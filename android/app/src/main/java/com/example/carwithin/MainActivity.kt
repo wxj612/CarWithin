@@ -796,7 +796,7 @@ class MainActivity : ComponentActivity() {
                                 Page.DIAGNOSTICS -> {
                                     Group("CarLife") {
                                         Setting(Icons.AutoMirrored.Outlined.ArrowForward, Blue, "仅连接 CarLife", enabled = !state.carLifeRunning && service != null) {
-                                            service?.startCarLife()
+                                            service?.startCarLife(host = selectedHost)
                                         }
                                     }
                                     Group("连接日志") {
