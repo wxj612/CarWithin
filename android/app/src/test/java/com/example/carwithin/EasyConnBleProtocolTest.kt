@@ -105,6 +105,8 @@ class EasyConnBleProtocolTest {
         assertTrue(model.matches("RT250_5678"))
         assertTrue(!model.matches("Home-Wi-Fi"))
 
+        val local = java.net.InetAddress.getByName("192.168.43.108") as java.net.Inet4Address
+        assertEquals("192.168.43.1", deriveSubnetGateway(local)?.hostAddress)
         assertTrue(isDashboardBluetoothName("ZS_A1B2"))
         assertTrue(isDashboardBluetoothName("CYCLONE-RT250"))
         assertTrue(!isDashboardBluetoothName("Xiaomi Buds 5"))

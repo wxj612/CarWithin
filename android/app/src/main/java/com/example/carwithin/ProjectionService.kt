@@ -9,8 +9,14 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiNetworkSpecifier
 import java.net.Inet4Address
+import java.net.InetAddress
+import android.os.PatternMatcher
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
@@ -77,6 +83,12 @@ internal fun resolveCarLifeCanvas(
     CarLifeResolutionMode.HD_900 -> 1600 to 900
     CarLifeResolutionMode.HD_720 -> 1280 to 720
     CarLifeResolutionMode.SD_480 -> InstrumentOutput.WIDTH to InstrumentOutput.HEIGHT
+}
+
+internal fun deriveSubnetGateway(local: Inet4Address): Inet4Address? {
+    val bytes = local.address
+    if (bytes.size != 4 || (bytes[3].toInt() and 0xFF) == 1) return null
+    return InetAddress.getByAddress(byteArrayOf(bytes[0], bytes[1], bytes[2], 1)) as? Inet4Address
 }
 
 internal fun isDashboardBluetoothName(name: CharSequence?): Boolean {
@@ -274,6 +286,7 @@ class ProjectionService : Service() {
     private var easyConnBleLink: EasyConnBleLink? = null
     private var route: P2pController.Route? = null
     private var apRoute = false
+    private var localWifiCallback: ConnectivityManager.NetworkCallback? = null
     private var source: CarLifeSession? = null
     private var output: InstrumentOutput? = null
     private var browser: LanPreviewServer? = null
@@ -477,6 +490,7 @@ class ProjectionService : Service() {
     }
 
     internal fun disconnect() {
+        releaseLocalWifi()
         val bleLink = easyConnBleLink
         if (bleLink != null) {
             easyConnBleLink = null
@@ -494,7 +508,143 @@ class ProjectionService : Service() {
         stopOutput()
         apRoute = false
         route = null
-        mutableState.update { it.copy(connected = false, connection = "仪表未连接") }
+        mutableState.update { it.copy(connected = false, connecting = false, connection = "仪表未连接") }
+    }
+
+    private fun releaseLocalWifi() {
+        val cb = localWifiCallback ?: return
+        localWifiCallback = null
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        runCatching { connectivity.bindProcessToNetwork(null) }
+        runCatching { connectivity.unregisterNetworkCallback(cb) }
+    }
+
+    internal fun savedLocalWifiSsid(model: InstrumentModel = state.value.model): String =
+        settings.getString("local_wifi_ssid_${model.name}", "").orEmpty()
+
+    internal fun savedLocalWifiPassword(model: InstrumentModel = state.value.model): String =
+        settings.getString("local_wifi_pwd_${model.name}", "").orEmpty()
+
+    internal fun defaultLocalWifiPrefix(model: InstrumentModel = state.value.model): String? = when (model) {
+        InstrumentModel.ZONGSHEN_RT250, InstrumentModel.ZONGSHEN_RT150E -> "ZS_"
+        else -> null
+    }
+
+    private fun resolveApGateway(model: InstrumentModel, properties: LinkProperties, local: Inet4Address): Inet4Address? {
+        val fixed = model.apGateway
+        if (fixed != null) return runCatching { InetAddress.getByName(fixed) as? Inet4Address }.getOrNull()
+        properties.routes.firstNotNullOfOrNull { candidate ->
+            (candidate.gateway as? Inet4Address)?.takeIf { candidate.isDefaultRoute }
+        }?.let { return it }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            (properties.dhcpServerAddress as? Inet4Address)?.let { return it }
+        }
+        return deriveSubnetGateway(local)
+    }
+
+    internal fun connectInstrumentLocalWifi(ssidInput: String, passwordInput: String) {
+        val model = state.value.model
+        if (!model.supportsAp || route != null || state.value.connecting) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            mutableState.update { it.copy(connection = "直连热点（保留流量）需要 Android 10 及以上系统") }
+            return
+        }
+        val ssid = ssidInput.trim()
+        val password = passwordInput
+        val prefix = defaultLocalWifiPrefix(model)
+        if (ssid.isEmpty() && prefix == null) {
+            mutableState.update { it.copy(connection = "请填写仪表 Wi-Fi 名称（SSID）") }
+            return
+        }
+        settings.edit()
+            .putString("local_wifi_ssid_${model.name}", ssid)
+            .putString("local_wifi_pwd_${model.name}", password)
+            .apply()
+        releaseLocalWifi()
+        val specBuilder = WifiNetworkSpecifier.Builder()
+        if (ssid.isNotEmpty()) {
+            specBuilder.setSsid(ssid)
+        } else {
+            specBuilder.setSsidPattern(PatternMatcher(requireNotNull(prefix), PatternMatcher.PATTERN_PREFIX))
+        }
+        if (password.isNotEmpty()) {
+            specBuilder.setWpa2Passphrase(password)
+        }
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .setNetworkSpecifier(specBuilder.build())
+            .build()
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        mutableState.update { it.copy(connecting = true, connection = "请在系统弹窗中选择仪表热点（不占用手机 4G/5G 流量）…") }
+        record("正在发起本地专属 Wi-Fi 直连（保留 4G/5G 流量）：${ssid.ifEmpty { "$prefix*" }}")
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var boundRoute = false
+
+            private fun tryBind(network: Network, properties: LinkProperties?) {
+                if (boundRoute || localWifiCallback !== this || properties == null) return
+                val local = properties.linkAddresses.firstNotNullOfOrNull { it.address as? Inet4Address } ?: return
+                val gateway = if (model.usesThinkerRide) null else resolveApGateway(model, properties, local) ?: return
+                boundRoute = true
+                val target = P2pController.Route(null, properties.interfaceName.orEmpty(), local, gateway, network)
+                main.post {
+                    if (localWifiCallback !== this) return@post
+                    val boundProcess = runCatching { connectivity.bindProcessToNetwork(network) }.getOrDefault(false)
+                    apRoute = true
+                    route = target
+                    mutableState.update {
+                        it.copy(connected = true, connecting = false, connection = "已直连仪表热点 · 手机流量保留")
+                    }
+                    record("本地专属 Wi-Fi 就绪：${local.hostAddress} → ${gateway?.hostAddress ?: "动态"}，进程绑定=$boundProcess（其他 App 仍走 4G/5G）")
+                    if (autoOutput || (source != null && output == null)) {
+                        autoOutput = true
+                        startOutput(false)
+                    }
+                }
+            }
+
+            override fun onAvailable(network: Network) {
+                tryBind(network, connectivity.getLinkProperties(network))
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                tryBind(network, linkProperties)
+            }
+
+            override fun onUnavailable() {
+                main.post {
+                    if (localWifiCallback !== this) return@post
+                    releaseLocalWifi()
+                    mutableState.update {
+                        it.copy(connected = false, connecting = false,
+                            connection = "未连上仪表热点（请核对密码，或先在系统 Wi-Fi 中断开/忽略仪表热点后重试）")
+                    }
+                    record("本地专属 Wi-Fi 直连未完成（用户取消、密码错误或未搜到热点）")
+                }
+            }
+
+            override fun onLost(network: Network) {
+                main.post {
+                    if (localWifiCallback !== this) return@post
+                    releaseLocalWifi()
+                    stopOutput("仪表本地 Wi-Fi 已断开")
+                    apRoute = false
+                    route = null
+                    mutableState.update {
+                        it.copy(connected = false, connecting = false, connection = "仪表本地 Wi-Fi 已断开")
+                    }
+                    record("仪表本地 Wi-Fi 连接已断开")
+                }
+            }
+        }
+        localWifiCallback = callback
+        try {
+            connectivity.requestNetwork(request, callback)
+        } catch (failure: Exception) {
+            releaseLocalWifi()
+            mutableState.update { it.copy(connecting = false, connection = "无法请求本地 Wi-Fi：${failure.message}") }
+            record("请求本地专属 Wi-Fi 失败：${failure.message}")
+        }
     }
 
     internal fun connectInstrumentAp() {
@@ -1086,6 +1236,7 @@ class ProjectionService : Service() {
         source = null
         session?.close()
         vehicleBle.close()
+        releaseLocalWifi()
         p2p.close()
         receiver.shutdownNow()
         sender.shutdown()

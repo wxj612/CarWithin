@@ -1179,7 +1179,58 @@ class MainActivity : ComponentActivity() {
         }
         var editingArea by remember(state.model) { mutableStateOf(false) }
         var readingInstrumentQr by remember(state.model) { mutableStateOf(false) }
-        if (readingInstrumentQr) InstrumentQrDialog { readingInstrumentQr = false }
+        var localWifiDialog by remember(state.model) { mutableStateOf(false) }
+        if (readingInstrumentQr) {
+            InstrumentQrDialog(
+                onConnectLocalWifi = if (state.model.supportsAp && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    { ssid, password -> service.connectInstrumentLocalWifi(ssid, password) }
+                } else null,
+                onDismiss = { readingInstrumentQr = false },
+            )
+        }
+        if (localWifiDialog) {
+            var ssidInput by remember(state.model) { mutableStateOf(service.savedLocalWifiSsid(state.model)) }
+            var pwdInput by remember(state.model) { mutableStateOf(service.savedLocalWifiPassword(state.model)) }
+            val defaultPrefix = service.defaultLocalWifiPrefix(state.model)
+            AlertDialog(
+                onDismissRequest = { localWifiDialog = false },
+                title = { Text("直连仪表热点（保留手机流量）") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "通过 Android 本地专属 Wi-Fi 直连仪表，仅 CarWithin 投屏走热点，高德地图和 3D 车道级导航继续走手机 4G/5G 流量。\n" +
+                                "请先在系统 Wi-Fi 中断开或忽略仪表热点，再点下方连接。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        androidx.compose.material3.OutlinedTextField(
+                            value = ssidInput,
+                            onValueChange = { ssidInput = it },
+                            label = { Text(if (defaultPrefix != null) "热点名称（可留空，默认搜 ${defaultPrefix}*）" else "热点名称（SSID）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        androidx.compose.material3.OutlinedTextField(
+                            value = pwdInput,
+                            onValueChange = { pwdInput = it },
+                            label = { Text("Wi-Fi 密码（无密码留空，如 12345678）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            localWifiDialog = false
+                            service.connectInstrumentLocalWifi(ssidInput, pwdInput)
+                        },
+                        enabled = ssidInput.isNotBlank() || defaultPrefix != null,
+                    ) { Text("连接") }
+                },
+                dismissButton = { TextButton(onClick = { localWifiDialog = false }) { Text("取消") } },
+            )
+        }
         Group("输出设置") {
             ModelSelector(service, state)
             Rule()
@@ -1202,6 +1253,12 @@ class MainActivity : ComponentActivity() {
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (state.model.supportsAp) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        Rule()
+                        Setting(Icons.Outlined.Share, Blue, "直连仪表热点（保留 4G/5G 流量）", "推荐·地图不断网") {
+                            localWifiDialog = true
+                        }
+                    }
                     Rule()
                     Setting(Icons.Outlined.Share, Indigo, "使用当前 Wi-Fi 热点（AP）") {
                         if (state.model.usesNamedAp &&
