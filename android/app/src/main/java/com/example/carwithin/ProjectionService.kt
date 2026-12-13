@@ -1220,7 +1220,12 @@ class ProjectionService : Service() {
         fun enableInstrument(enabled: Boolean) {
             if ((instrumentDecoder != null) == enabled) return
             instrumentDecoder?.release()
-            instrumentDecoder = if (enabled) H264Decoder(this) else null
+            val targetProfile = state.value.model.profile
+            // Keep at least 1280×720 before GPU bilinear scaling so 720p text and 3D icons stay crisp,
+            // while still downsampling 1080p+ frames to prevent CPU decode bottlenecks.
+            val targetW = if (targetProfile != null) maxOf(targetProfile.width(), 1280) else 0
+            val targetH = if (targetProfile != null) maxOf(targetProfile.height(), 720) else 0
+            instrumentDecoder = if (enabled) H264Decoder(this, targetW, targetH) else null
             instrumentWaitingForKey = enabled
             preview.clear()
             if (enabled) receiver.execute { requestFrame() }
