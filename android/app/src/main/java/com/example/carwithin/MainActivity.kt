@@ -138,7 +138,7 @@ private val instrumentBrands = listOf(
     "春风" to listOf(InstrumentModel.CFMOTO_5, InstrumentModel.CFMOTO_62, InstrumentModel.CFMOTO_700MT,
         InstrumentModel.CFMOTO_800MT, InstrumentModel.CFMOTO_800MTX, InstrumentModel.CFMOTO_675SRR, InstrumentModel.CFMOTO_500SR),
     "本田" to listOf(InstrumentModel.HONDA_NS150LA, InstrumentModel.HONDA_NS125LA, InstrumentModel.HONDA_NS150GX, InstrumentModel.HONDA_NWG150, InstrumentModel.HONDA_NWF150, InstrumentModel.WUYANG_NWT150_PRO_2025),
-    "赛科龙" to listOf(InstrumentModel.ZONGSHEN_RT150E),
+    "赛科龙" to listOf(InstrumentModel.ZONGSHEN_RT150E, InstrumentModel.ZONGSHEN_RT250),
     "贝纳利" to listOf(InstrumentModel.BENELLI_TRK, InstrumentModel.BENELLI_552X_2024),
     "无极" to listOf(InstrumentModel.VOGE_DS800X, InstrumentModel.VOGE_SR150C),
     "升仕" to listOf(InstrumentModel.ZONTES_150D, InstrumentModel.ZONTES_368E, InstrumentModel.ZONTES_368G, InstrumentModel.ZONTES_703RR),
@@ -683,12 +683,18 @@ class MainActivity : ComponentActivity() {
                                                     navigationPreferences.edit().putBoolean("full_amap", enabled).apply()
                                                 })
                                             })
-                                            if (fullAmapEnabled && state.model != InstrumentModel.BROWSER) {
+                                            if ((fullAmapEnabled || state.model == InstrumentModel.ZONGSHEN_RT250) && state.model != InstrumentModel.BROWSER) {
                                                 Rule()
                                                 var resolutionExpanded by remember { mutableStateOf(false) }
                                                 Box {
-                                                    val currentCanvas = service?.resolvedCanvasFor(state.resolutionMode, state.model)
-                                                        ?: (state.resolvedCanvasWidth to state.resolvedCanvasHeight)
+                                                    val currentCanvas = if (!fullAmapEnabled &&
+                                                        state.model == InstrumentModel.ZONGSHEN_RT250 &&
+                                                        state.resolutionMode == CarLifeResolutionMode.INSTRUMENT_PROPORTIONAL) {
+                                                        1280 to 720
+                                                    } else {
+                                                        service?.resolvedCanvasFor(state.resolutionMode, state.model)
+                                                            ?: (state.resolvedCanvasWidth to state.resolvedCanvasHeight)
+                                                    }
                                                     val resValue = when (state.resolutionMode) {
                                                         CarLifeResolutionMode.PHONE_PROPORTIONAL,
                                                         CarLifeResolutionMode.INSTRUMENT_PROPORTIONAL ->

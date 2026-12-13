@@ -288,8 +288,7 @@ class ProjectionService : Service() {
         val savedResKey = settings.getString("carlife_resolution_mode", null)
         val savedResMode = CarLifeResolutionMode.entries.find { it.name == savedResKey } ?: DEFAULT_CARLIFE_RESOLUTION_MODE
         val initialModel = savedModel ?: state.value.model
-        val (phoneW, phoneH) = phoneScreenSize()
-        val (canvasW, canvasH) = resolveCarLifeCanvas(savedResMode, initialModel, phoneW, phoneH)
+        val (canvasW, canvasH) = resolvedCanvasFor(savedResMode, initialModel)
         mutableState.update {
             it.copy(fps = settings.getInt("fps", DEFAULT_CARLIFE_FPS).takeIf { fps -> fps in carLifeFrameRates } ?: DEFAULT_CARLIFE_FPS,
                 resolutionMode = savedResMode,
@@ -329,7 +328,10 @@ class ProjectionService : Service() {
                         bindVehicleTarget(next.target())
                     }
                     pendingVehicleTarget = null
-                    if (autoOutput) startOutput(false)
+                    if (autoOutput || (source != null && output == null && !needsVehicleNavigation)) {
+                        autoOutput = true
+                        startOutput(false)
+                    }
                 }
             }
             override fun connectionStatus(message: String, connecting: Boolean) {
@@ -523,7 +525,10 @@ class ProjectionService : Service() {
         apRoute = true
         route = target
         mutableState.update { it.copy(connected = true, connection = "已连接仪表热点 · AP") }
-        if (autoOutput) startOutput(false)
+        if (autoOutput || (source != null && output == null)) {
+            autoOutput = true
+            startOutput(false)
+        }
     }
 
     private fun vehicleTargetKey(): String? = vehicleBle.state.value.saved?.let {
@@ -561,10 +566,30 @@ class ProjectionService : Service() {
         settings.edit().putInt("fps", fps).apply()
     }
 
+    private fun savedNegotiatedSize(model: InstrumentModel): Pair<Int, Int>? {
+        val w = settings.getInt("negotiated_width_${model.name}", 0)
+        val h = settings.getInt("negotiated_height_${model.name}", 0)
+        return if (w in 240..1920 && h in 240..1920) w to h else null
+    }
+
+    private fun rememberNegotiatedSize(model: InstrumentModel, width: Int, height: Int) {
+        if (width !in 240..1920 || height !in 240..1920) return
+        val previous = savedNegotiatedSize(model)
+        if (previous == (width to height)) return
+        settings.edit()
+            .putInt("negotiated_width_${model.name}", width)
+            .putInt("negotiated_height_${model.name}", height)
+            .apply()
+        val (canvasW, canvasH) = resolvedCanvasFor(state.value.resolutionMode, model)
+        if (state.value.model == model) {
+            mutableState.update { it.copy(resolvedCanvasWidth = canvasW, resolvedCanvasHeight = canvasH) }
+        }
+        record("已记录 ${model.title} 仪表实测分辨率 ${width}×${height}（下次启动 CarLife 将按 ${canvasW}×${canvasH} 等比铺满）")
+    }
+
     internal fun selectResolutionMode(mode: CarLifeResolutionMode) {
         if (source != null || output != null) return
-        val (phoneW, phoneH) = phoneScreenSize()
-        val (canvasW, canvasH) = resolveCarLifeCanvas(mode, state.value.model, phoneW, phoneH)
+        val (canvasW, canvasH) = resolvedCanvasFor(mode, state.value.model)
         mutableState.update {
             it.copy(resolutionMode = mode, resolvedCanvasWidth = canvasW, resolvedCanvasHeight = canvasH)
         }
@@ -572,6 +597,11 @@ class ProjectionService : Service() {
     }
 
     internal fun resolvedCanvasFor(mode: CarLifeResolutionMode, model: InstrumentModel = state.value.model): Pair<Int, Int> {
+        if (mode == CarLifeResolutionMode.INSTRUMENT_PROPORTIONAL && model == InstrumentModel.ZONGSHEN_RT250) {
+            savedNegotiatedSize(model)?.let { (w, h) ->
+                return proportionalCanvasSize(w, h, forceLandscape = false)
+            }
+        }
         val (phoneW, phoneH) = phoneScreenSize()
         return resolveCarLifeCanvas(mode, model, phoneW, phoneH)
     }
@@ -634,10 +664,12 @@ class ProjectionService : Service() {
         } else null
         val fullAmap = Build.VERSION.SDK_INT >= 29 &&
             getSharedPreferences("android_navigation", MODE_PRIVATE).getBoolean("full_amap", false)
-        val (preferredWidth, preferredHeight) = if (fullAmap) {
-            resolvedCanvasFor(state.value.resolutionMode)
-        } else {
-            InstrumentOutput.WIDTH to InstrumentOutput.HEIGHT
+        val (preferredWidth, preferredHeight) = when {
+            fullAmap -> resolvedCanvasFor(state.value.resolutionMode)
+            state.value.model == InstrumentModel.ZONGSHEN_RT250 ->
+                if (state.value.resolutionMode == CarLifeResolutionMode.INSTRUMENT_PROPORTIONAL) 1280 to 720
+                else resolvedCanvasFor(state.value.resolutionMode)
+            else -> InstrumentOutput.WIDTH to InstrumentOutput.HEIGHT
         }
         val session = CarLifeSession(state.value.fps, browserSize?.first ?: preferredWidth,
             browserSize?.second ?: preferredHeight,
@@ -821,6 +853,11 @@ class ProjectionService : Service() {
                             }
                         }, delayMs)
                     }
+                }
+            },
+            onNegotiatedSize = { w, h ->
+                main.post {
+                    if (output === session) rememberNegotiatedSize(model, w, h)
                 }
             },
         )
